@@ -1,0 +1,37 @@
+{
+  "binary": "~/.local/bin/agy",
+  "profile_launcher": "./scripts/agy-profile",
+  "probe_cwd": "~",
+  "model": "Gemini 4 Neon (High)",
+  "prime_group": "gemini",
+  "prime_models": {
+    "gemini": "gemini-3.8-flash-low",
+    "3p": "claude-sonnet-5-5-low"
+  },
+  "min_remaining_percent": 5,
+  "refresh_priority_minutes": 60,
+  "busy_penalty": 20,
+  "query_timeout_seconds": 20,
+  "accounts": {
+    "acc1": {
+      "home": "~/.agy-accounts/acc1",
+      "weight": 1.0,
+      "label": "acc1",
+      "aliases": ["1", "agy1"]
+    },
+    "acc2": {
+      "home": "~/.agy-accounts/acc2",
+      "weight": 1.0,
+      "label": "acc2",
+      "aliases": ["2", "agy2"]
+    }
+  },
+  "schedule": {
+    "timezone": "Asia/Shanghai",
+    "group": "gemini",
+    "slots": {
+      "acc1": ["07:00", "12:00", "17:00"],
+      "acc2": ["09:30", "14:30", "19:30"]
+    }
+  }
+}

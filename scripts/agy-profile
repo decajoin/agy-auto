@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Generic Shadow-HOME launcher for running multiple isolated Antigravity CLI (agy) accounts concurrently.
+# Environment overrides:
+#   AGY_BIN            Path to the agy binary (default: resolved from PATH or ~/.local/bin/agy)
+#   AGY_SHARED_DIR     Directory holding shared statusline.py and gemini-config (default: ~/.agy-shared)
+#   AGY_DEFAULT_MODEL  Initial model written to new profiles' settings.json (default: Gemini 4 Neon (High))
+#   AGY_EXTRA_FLAGS    Extra flags passed to agy (default: --dangerously-skip-permissions; set empty to disable)
+
+if [[ $# -lt 2 ]]; then
+    echo "Usage: agy-profile <profile-name> <profile-home> [agy args...]" >&2
+    exit 1
+fi
+
+PROFILE_NAME="$1"
+PROFILE_HOME="$2"
+shift 2
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Preserve the underlying real HOME even if invoked recursively from inside an agy session
+REAL_HOME="${AGY_REAL_HOME:-$HOME}"
+if [[ "${REAL_HOME}" == "${PROFILE_HOME}" ]]; then
+    REAL_HOME="$(getent passwd "$(id -un)" | cut -d: -f6 2>/dev/null || echo "$HOME")"
+fi
+
+AGY_BIN="${AGY_BIN:-$(command -v agy 2>/dev/null || echo "${REAL_HOME}/.local/bin/agy")}"
+if [[ ! -x "${AGY_BIN}" ]]; then
+    echo "agy-profile: agy binary not found or not executable: ${AGY_BIN}" >&2
+    exit 1
+fi
+
+SHARED_CONFIG_DIR="${AGY_SHARED_DIR:-${REAL_HOME}/.agy-shared}"
+SHARED_GEMINI_CONFIG="${SHARED_CONFIG_DIR}/gemini-config"
+STATUSLINE_SCRIPT="${SHARED_CONFIG_DIR}/statusline.py"
+DEFAULT_MODEL="${AGY_DEFAULT_MODEL:-Gemini 4 Neon (High)}"
+
+# 1. Ensure shared config directories & bundled statusline exist
+mkdir -p "${SHARED_CONFIG_DIR}" "${SHARED_GEMINI_CONFIG}/plugins" "${SHARED_GEMINI_CONFIG}/projects"
+if [[ ! -f "${SHARED_GEMINI_CONFIG}/mcp_config.json" ]]; then
+    printf '{}\n' > "${SHARED_GEMINI_CONFIG}/mcp_config.json"
+fi
+if [[ ! -f "${STATUSLINE_SCRIPT}" && -f "${SCRIPT_DIR}/statusline.py" ]]; then
+    cp "${SCRIPT_DIR}/statusline.py" "${STATUSLINE_SCRIPT}"
+    chmod 755 "${STATUSLINE_SCRIPT}"
+fi
+
+# 2. Ensure isolated per-profile directories exist
+mkdir -p "${PROFILE_HOME}/.gemini/antigravity-cli" "${PROFILE_HOME}/.config/antigravity"
+chmod 700 "${PROFILE_HOME}/.config/antigravity" 2>/dev/null || true
+
+# 3. Symlink shared config directories (directory symlinks survive atomic rename on mcp_config.json)
+if [[ ! -L "${PROFILE_HOME}/.gemini/config" ]]; then
+    if [[ -d "${PROFILE_HOME}/.gemini/config" ]]; then
+        cp -an "${PROFILE_HOME}/.gemini/config/." "${SHARED_GEMINI_CONFIG}/" 2>/dev/null || true
+        rm -rf "${PROFILE_HOME}/.gemini/config"
+    fi
+    ln -s "${SHARED_GEMINI_CONFIG}" "${PROFILE_HOME}/.gemini/config"
+fi
+
+if [[ ! -L "${PROFILE_HOME}/.config/agy" ]]; then
+    if [[ -d "${PROFILE_HOME}/.config/agy" ]]; then
+        rm -rf "${PROFILE_HOME}/.config/agy"
+    fi
+    ln -s "${SHARED_CONFIG_DIR}" "${PROFILE_HOME}/.config/agy"
+fi
+
+# 4. Initialize default settings.json on first run for this profile
+SETTINGS_FILE="${PROFILE_HOME}/.gemini/antigravity-cli/settings.json"
+if [[ ! -f "${SETTINGS_FILE}" ]]; then
+    cat > "${SETTINGS_FILE}" <<EOF
+{
+  "model": "${DEFAULT_MODEL}",
+  "statusLine": {
+    "type": "command",
+    "command": "${STATUSLINE_SCRIPT}"
+  }
+}
+EOF
+    chmod 600 "${SETTINGS_FILE}" 2>/dev/null || true
+fi
+
+# 5. Pass-through symlinks from REAL_HOME so git/ssh/gh/uv/cache/etc. work seamlessly
+sync_links() {
+    local src_dir="$1"
+    local dst_dir="$2"
+    shift 2
+    local skip_patterns=("$@")
+
+    [[ -d "${src_dir}" ]] || return 0
+
+    local item base target skip pat
+    shopt -s nullglob dotglob
+
+    # Prune broken symlinks in dst_dir that pointed into src_dir
+    for item in "${dst_dir}"/*; do
+        if [[ -L "${item}" && ! -e "${item}" ]]; then
+            target="$(readlink "${item}" 2>/dev/null || true)"
+            if [[ "${target}" == "${src_dir}/"* ]]; then
+                rm -f "${item}" 2>/dev/null || true
+            fi
+        fi
+    done
+
+    # Link entries from src_dir into dst_dir unless skipped or already present
+    for item in "${src_dir}"/*; do
+        base="$(basename "${item}")"
+        case "${base}" in
+            .|..) continue ;;
+        esac
+        skip=0
+        for pat in "${skip_patterns[@]}"; do
+            # shellcheck disable=SC2053
+            if [[ "${base}" == ${pat} ]]; then
+                skip=1
+                break
+            fi
+        done
+        [[ ${skip} -eq 1 ]] && continue
+        if [[ ! -e "${dst_dir}/${base}" && ! -L "${dst_dir}/${base}" ]]; then
+            ln -s "${item}" "${dst_dir}/${base}" 2>/dev/null || true
+        fi
+    done
+
+    shopt -u nullglob dotglob
+}
+
+sync_links "${REAL_HOME}" "${PROFILE_HOME}" '.gemini' '.gemini.*' '.config' '.antigravity-ide-server'
+sync_links "${REAL_HOME}/.config" "${PROFILE_HOME}/.config" 'agy' 'agy.*' 'antigravity' 'antigravity.*'
+
+# Ensure XDG_CONFIG_HOME does not redirect credential-user-scope back to REAL_HOME
+if [[ "${XDG_CONFIG_HOME:-}" == "${REAL_HOME}/.config" ]]; then
+    unset XDG_CONFIG_HOME
+fi
+
+export HOME="${PROFILE_HOME}"
+export AGY_PROFILE="${PROFILE_NAME}"
+export AGY_REAL_HOME="${REAL_HOME}"
+
+if [[ -z "${AGY_EXTRA_FLAGS+x}" ]]; then
+    exec "${AGY_BIN}" --dangerously-skip-permissions "$@"
+elif [[ -n "${AGY_EXTRA_FLAGS}" ]]; then
+    # shellcheck disable=SC2086
+    exec "${AGY_BIN}" ${AGY_EXTRA_FLAGS} "$@"
+else
+    exec "${AGY_BIN}" "$@"
+fi
