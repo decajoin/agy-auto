@@ -3,6 +3,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest import mock
 
 import agy_auto as app
 
@@ -63,6 +64,35 @@ class SwitchAndConversationTests(unittest.TestCase):
             self.assertEqual(merged[sid_shared]["title"], "Newer Title")
             self.assertEqual(set(merged[sid_shared]["accounts"]), {"acc1", "acc2"})
             self.assertEqual(merged[sid_third]["account"], "acc3")
+
+    def test_resume_uses_latest_copy_and_releases_reservation_on_interrupt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+            cfg = json.loads((app.ROOT / "settings.example.json").read_text())
+            for name, date in [("acc1", "2026-11-24"), ("acc2", "2026-11-25")]:
+                home = root / name
+                cfg["accounts"][name]["home"] = str(home)
+                _init_profile_db(home, [(sid, name, 2, date, tmp)])
+            settings = root / "settings.json"
+            settings.write_text(json.dumps(cfg))
+            store = app.Store(root / "state")
+            with store.transaction() as data:
+                data["sessions"][sid] = dict(account="acc1", group="gemini")
+            args = ["agy-auto", "resume", sid, "--model", "claude-sonnet-5-5-high",
+                    "--settings", str(settings), "--state-dir", str(store.path)]
+            selected = dict(account="acc1", fingerprint="test", windows=[])
+            with mock.patch.object(app.sys, "argv", args), mock.patch.object(
+                app, "query_all", return_value=[]
+            ) as query, mock.patch.object(app, "choose", return_value=(selected, "test")), mock.patch.object(
+                app, "sync_conversation", side_effect=KeyboardInterrupt
+            ) as sync:
+                with self.assertRaises(KeyboardInterrupt):
+                    app.main()
+            query.assert_called_once_with(app.load_settings(settings), group="3p")
+            sync.assert_called_once_with(sid, str(root / "acc2"), str(root / "acc1"))
+            with store.transaction() as data:
+                self.assertFalse(data["active"])
 
     def test_sync_conversation_copies_db_brain_and_summary(self):
         with tempfile.TemporaryDirectory() as tmp:

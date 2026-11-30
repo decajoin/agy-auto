@@ -582,7 +582,7 @@ def account_conversations(account_name: str, home: str | Path) -> dict[str, dict
     return result
 
 
-def all_conversations(cfg: dict) -> dict[str, dict]:
+def all_conversations(cfg: dict, tracked: dict | None = None) -> dict[str, dict]:
     """Aggregate conversations across all configured accounts, keeping the newest copy per UUID."""
     merged: dict[str, dict] = {}
     for name, account in cfg["accounts"].items():
@@ -595,9 +595,10 @@ def all_conversations(cfg: dict) -> dict[str, dict]:
                     accounts = list(existing["accounts"])
                     if name not in accounts:
                         accounts.append(name)
-                    if meta["updated_at"] > existing["updated_at"] or (
-                        meta["updated_at"] == existing["updated_at"] and meta["step_count"] > existing["step_count"]
-                    ):
+                    rank = (meta["updated_at"], meta["step_count"])
+                    current_rank = (existing["updated_at"], existing["step_count"])
+                    preferred = (tracked or {}).get(sid, {}).get("account")
+                    if rank > current_rank or (rank == current_rank and name == preferred):
                         merged[sid] = dict(meta, accounts=accounts)
                     else:
                         existing["accounts"] = accounts
@@ -612,6 +613,7 @@ def sync_conversation(sid: str, src_home: str | Path, dst_home: str | Path) -> N
     if not src_conv.is_file():
         raise ValueError(f"源账号缺少会话文件：{src_conv}")
 
+    # 1. Backup conversation SQLite DB cleanly (handles WAL files safely)
     dst_conv_dir = dst_cli / "conversations"
     dst_conv_dir.mkdir(parents=True, exist_ok=True)
     dst_conv = dst_conv_dir / f"{sid}.db"
@@ -619,23 +621,49 @@ def sync_conversation(sid: str, src_home: str | Path, dst_home: str | Path) -> N
     try:
         with sqlite3.connect(src_conv.as_uri() + "?mode=ro", uri=True, timeout=5) as src_conn:
             with sqlite3.connect(str(tmp_conv), timeout=5) as dst_conn:
-                src_conn.backup(dst_conn)
+                last_ready = time.monotonic()
+
+                def report_backup(status, remaining, total):
+                    nonlocal last_ready
+                    now = time.monotonic()
+                    if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                        if now - last_ready >= 10:
+                            raise TimeoutError(f"源会话数据库持续被锁定，请稍后重试：{src_conv}")
+                    else:
+                        last_ready = now
+
+                print(f"正在备份会话数据库（{src_conv.stat().st_size:,} 字节）…", file=sys.stderr, flush=True)
+                src_conn.backup(dst_conn, pages=512, progress=report_backup)
         tmp_conv.chmod(0o600)
         os.replace(tmp_conv, dst_conv)
+        # Remove stale WAL/SHM sidecars if destination previously held an older copy
         for suffix in ("-wal", "-shm"):
             Path(str(dst_conv) + suffix).unlink(missing_ok=True)
     finally:
         tmp_conv.unlink(missing_ok=True)
 
+    # 2. Copy brain/<sid> artifacts and transcripts if present
     src_brain = src_cli / "brain" / sid
     if src_brain.is_dir():
         dst_brain = dst_cli / "brain" / sid
         dst_brain.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(src_brain, dst_brain, dirs_exist_ok=True)
+        print("正在复制会话附件和记录（跳过 scratch 临时工作区）…", file=sys.stderr, flush=True)
+        # Scratch directories may link to large caches outside the session.
+        def skip_work_files(directory, names):
+            skipped = []
+            for name in names:
+                entry = Path(directory) / name
+                if entry == src_brain / "scratch" or entry.is_symlink():
+                    skipped.append(name)
+            return skipped
 
+        shutil.copytree(src_brain, dst_brain, dirs_exist_ok=True, ignore=skip_work_files)
+
+    # 3. Upsert summary row into target conversation_summaries.db if both DBs exist
     src_sum = src_cli / "conversation_summaries.db"
     dst_sum = dst_cli / "conversation_summaries.db"
     if src_sum.is_file() and dst_sum.is_file():
+        print("正在同步会话摘要…", file=sys.stderr, flush=True)
         with sqlite3.connect(src_sum.as_uri() + "?mode=ro", uri=True, timeout=5) as sconn:
             sconn.row_factory = sqlite3.Row
             row = sconn.execute("SELECT * FROM conversation_summaries WHERE conversation_id = ?", (sid,)).fetchone()
@@ -1127,10 +1155,10 @@ def main() -> int:
 
     if args.command in ("resume", "switch"):
         picking = args.command == "resume" and not args.session and not args.last
-        conv_map = all_conversations(cfg)
+        with store.transaction() as data:
+            tracked = dict(data["sessions"])
+        conv_map = all_conversations(cfg, tracked)
         if picking:
-            with store.transaction() as data:
-                tracked = dict(data["sessions"])
             choice = pick_session(
                 conv_map,
                 tracked,
@@ -1164,7 +1192,10 @@ def main() -> int:
         raise ValueError("会话 ID、--last 和 --exec 仅适用于 resume/switch")
 
     try:
-        rows = query_all(cfg, group=focus_group)
+        model = args.model or old.get("model") or cfg["model"]
+        saved_group = old.get("group") if not args.model else None
+        group = quota_group_for_model(model, args.group or saved_group)
+        rows = query_all(cfg, group=group)
         if args.command == "status":
             with store.transaction() as data:
                 active = dict(data["active"])
@@ -1194,9 +1225,7 @@ def main() -> int:
 
         meta = conv_map.get(sid, {}) if sid else {}
         cwd = str(Path(args.cwd or old.get("cwd") or meta.get("cwd") or os.getcwd()).resolve())
-        model = args.model or old.get("model") or cfg["model"]
         effort = args.effort or old.get("effort")
-        group = quota_group_for_model(model, args.group or old.get("group"))
         mode = "exec" if args.command == "exec" or args.exec_mode else "interactive"
         launch_id = uuid.uuid4().hex
 
@@ -1228,62 +1257,57 @@ def main() -> int:
                     started_at=time.time(),
                 )
 
-        pass_model = bool(args.model or mode == "exec" or model != cfg["model"])
-        command = build_launch_command(
-            cfg,
-            selected["account"],
-            mode=mode,
-            model=model,
-            effort=effort,
-            session=sid,
-            extra=extra,
-            pass_model=pass_model,
-        )
-
-        need_sync = bool(sid and old.get("account") and old["account"] != selected["account"])
-        if need_sync:
-            window = next((w for w in selected["windows"] if w["duration_mins"] == 300), None)
-            quota_str = _format_window(window) if window else "5h 额度未知"
-            print(
-                f"{display_account(old['account'], cfg)} → {display_account(selected['account'], cfg)}｜{group} {quota_str}",
-                file=sys.stderr,
-                flush=True,
-            )
-
-        if args.dry_run:
-            print(
-                json.dumps(
-                    dict(
-                        account=selected["account"],
-                        group=group,
-                        reason=reason,
-                        cwd=cwd,
-                        model=model,
-                        sync_from=old.get("account") if need_sync else None,
-                        command=command,
-                        session=sid,
-                    ),
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-            return 0
-
-        if need_sync:
-            src_acct = old["account"]
-            if sid in conv_map and src_acct not in conv_map[sid].get("accounts", []):
-                src_acct = conv_map[sid]["account"]
-            print(
-                f"同步会话 {sid}：{display_account(src_acct, cfg)} → {display_account(selected['account'], cfg)}…",
-                file=sys.stderr,
-                flush=True,
-            )
-            sync_conversation(sid, cfg["accounts"][src_acct]["home"], cfg["accounts"][selected["account"]]["home"])
-
-        print(f"选择 {display_account(selected['account'], cfg)}：{reason}；模型 {model}", file=sys.stderr)
-        before = set(account_conversations(selected["account"], cfg["accounts"][selected["account"]]["home"])) if not sid and mode == "interactive" else set()
-        store.log(dict(event="start", launch=launch_id, account=selected["account"], group=group, session=sid, reason=reason))
         try:
+            # Pass --model explicitly if user specified --model, or in exec mode, or if model differs from default
+            pass_model = bool(args.model or mode == "exec" or model != cfg["model"])
+            command = build_launch_command(
+                cfg,
+                selected["account"],
+                mode=mode,
+                model=model,
+                effort=effort,
+                session=sid,
+                extra=extra,
+                pass_model=pass_model,
+            )
+
+            src_acct = meta.get("account")
+            need_sync = bool(src_acct and src_acct != selected["account"])
+            if need_sync:
+                window = next((w for w in selected["windows"] if w["duration_mins"] == 300), None)
+                quota_str = _format_window(window) if window else "5h 额度未知"
+                print(
+                    f"{display_account(src_acct, cfg)} → {display_account(selected['account'], cfg)}｜{group} {quota_str}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+            if args.dry_run:
+                print(
+                    json.dumps(
+                        dict(
+                            account=selected["account"],
+                            group=group,
+                            reason=reason,
+                            cwd=cwd,
+                            model=model,
+                            sync_from=src_acct if need_sync else None,
+                            command=command,
+                            session=sid,
+                        ),
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                return 0
+
+            if need_sync:
+                print(f"同步会话 {sid}：{display_account(src_acct, cfg)} → {display_account(selected['account'], cfg)}…", file=sys.stderr, flush=True)
+                sync_conversation(sid, cfg["accounts"][src_acct]["home"], cfg["accounts"][selected["account"]]["home"])
+
+            print(f"选择 {display_account(selected['account'], cfg)}：{reason}；模型 {model}", file=sys.stderr)
+            before = set(account_conversations(selected["account"], cfg["accounts"][selected["account"]]["home"])) if not sid and mode == "interactive" else set()
+            store.log(dict(event="start", launch=launch_id, account=selected["account"], group=group, session=sid, reason=reason))
             code, actual = run_child(
                 command,
                 launch_env(cfg, selected["account"]),
@@ -1307,8 +1331,9 @@ def main() -> int:
             store.log(dict(event="exit", launch=launch_id, account=selected["account"], group=group, session=actual, exit_code=code))
             return code
         finally:
-            with store.transaction() as data:
-                data["active"].pop(launch_id, None)
+            if not args.dry_run:
+                with store.transaction() as data:
+                    data["active"].pop(launch_id, None)
     finally:
         for f in held:
             with contextlib.suppress(OSError):
