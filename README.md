@@ -8,7 +8,7 @@
 - **零 Token 实时查额度**：通过官方 `--settings` + `statusLine` 钩子并发拉取全部账号的真实额度，不调用模型、不消耗配额；同时展示 **Gemini 组（5h / 周）** 与 **3P 组（Claude / GPT，5h / 周）**。
 - **自动按模型组评分选号**：根据 `--model` 或 `--group` 自动匹配对应额度组，结合剩余比例、60 分钟内刷新优先分、账号权重与活跃任务惩罚动态选号。
 - **多账号并发隔离**：内置 [`scripts/agy-profile`](scripts/agy-profile) Shadow-HOME 包装脚本，隔离各账号登录凭证与对话数据库，同时共享 `mcp_config.json`、`config.json` 与 [`scripts/statusline.py`](scripts/statusline.py)，支持多终端并发运行。
-- **聚合会话恢复 & 跨账号交接**：聚合所有账号的 `conversation_summaries.db`，支持 `fzf` 搜索恢复（`Ctrl-S` 实时查额度），并通过 SQLite `backup()` 安全同步会话与 `brain/` 目录实现 `switch` 跨账号无缝交接。
+- **聚合会话恢复 & 跨账号交接**：聚合所有账号的 `conversation_summaries.db`，支持 `fzf` 搜索恢复（`Enter` 自动选号、`Ctrl-A` 查额度并手动选账号、`Ctrl-S` 查额度并支持直接输入编号/账号名恢复），并通过 SQLite `backup()` 安全同步会话与 `brain/` 目录实现 `switch` 跨账号无缝交接。
 - **配置驱动的定时错峰窗口**：`agy-window-schedule` 按 `settings.json` 中的时点自动预热空闲 5h 窗口，增删账号无需修改代码。
 
 ---
@@ -171,7 +171,7 @@ agy-auto                                       # 自动选择最优账号启动�
 agy-auto --account acc2                        # 指定账号（支持账号 ID、label 或 alias）
 agy-auto --model claude-sonnet-5-5-high        # 自动按 3P 额度组选号并以指定模型启动
 agy-auto --dry-run                             # 只展示选号结果与启动命令，不实际启动
-agy-auto resume                                # 汇总全部账号会话，fzf 搜索恢复（Ctrl-S 查额度）
+agy-auto resume                                # 汇总全部账号会话，fzf 搜索恢复（Enter 自动恢复，Ctrl-A 查额度选账号，Ctrl-S 查额度并可输入编号/账号名直接恢复）
 agy-auto resume <会话UUID>                      # 优先沿用原账号恢复
 agy-auto resume --last                         # 恢复当前目录最近更新的会话
 agy-auto switch <会话UUID>                      # 排除旧账号，同步会话后切换到其他可用账号

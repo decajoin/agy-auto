@@ -473,10 +473,10 @@ def choose(rows: list[dict], cfg: dict, active: dict, *, group: str = "gemini", 
         raise ValueError(f"没有可用账号（额度组 {group}）；运行 agy-auto status 查看额度和刷新时间。")
     retained = next((r for r in candidates if r["account"] == preferred), None)
     selected = retained or max(candidates, key=lambda r: r["score"])
-    if retained:
-        reason = f"原账号额度充足（{group}），保留会话归属"
-    elif forced:
+    if forced:
         reason = f"手动指定账号，已确认 {group} 额度可用"
+    elif retained:
+        reason = f"原账号额度充足（{group}），保留会话归属"
     else:
         reason = f"{group} 综合评分 {selected['score']}，刷新优先分 {selected['urgency']}，运行任务 {selected['busy']}"
     return selected, reason
@@ -490,24 +490,27 @@ def _format_window(w: dict) -> str:
     return f"{label} {w['remaining']:g}%（刷新 {reset}）"
 
 
+def format_quota_row(row: dict, focus_group: str = "gemini", cfg: dict | None = None, width: int = 6) -> str:
+    name = display_account(row["account"], cfg)
+    if not row.get("ok"):
+        return f"{name:{width}} [{row['reason']}]"
+    parts = []
+    for grp_name, grp_label in (("gemini", "Gemini"), ("3p", "3P")):
+        grp = (row.get("groups") or {}).get(grp_name)
+        if not grp or not grp["windows"]:
+            continue
+        marker = "*" if grp_name == focus_group else " "
+        win_text = " / ".join(_format_window(w) for w in grp["windows"])
+        parts.append(f"{marker}{grp_label}: {win_text}")
+    grp_status = (row.get("groups") or {}).get(focus_group, {}).get("reason", row["reason"])
+    return f"{name:{width}} {' ｜ '.join(parts)} [{grp_status}]"
+
+
 def print_quota_rows(rows: list[dict], file, focus_group: str = "gemini", cfg: dict | None = None):
     width = max((len(display_account(r["account"], cfg)) for r in rows), default=6)
     width = max(width, 6)
     for row in rows:
-        name = display_account(row["account"], cfg)
-        if not row.get("ok"):
-            print(f"{name:{width}} [{row['reason']}]", file=file)
-            continue
-        parts = []
-        for grp_name, grp_label in (("gemini", "Gemini"), ("3p", "3P")):
-            grp = (row.get("groups") or {}).get(grp_name)
-            if not grp or not grp["windows"]:
-                continue
-            marker = "*" if grp_name == focus_group else " "
-            win_text = " / ".join(_format_window(w) for w in grp["windows"])
-            parts.append(f"{marker}{grp_label}: {win_text}")
-        grp_status = (row.get("groups") or {}).get(focus_group, {}).get("reason", row["reason"])
-        print(f"{name:{width}} {' ｜ '.join(parts)} [{grp_status}]", file=file)
+        print(format_quota_row(row, focus_group=focus_group, cfg=cfg, width=width), file=file)
 
 
 def _parse_workspace_cwd(workspace_uris: str | None) -> str:
@@ -692,12 +695,176 @@ def sync_conversation(sid: str, src_home: str | Path, dst_home: str | Path) -> N
                 dconn.commit()
 
 
-def pick_session(rows: dict[str, dict], tracked: dict, cfg: dict, cwd: str, *, store: Store, focus_group: str = "gemini"):
+_PICK_EOF = object()
+
+
+def _row_group_info(row: dict, focus_group: str) -> tuple[bool, str]:
+    if not row.get("ok"):
+        return False, row.get("reason", "查询失败")
+    grp = (row.get("groups") or {}).get(focus_group)
+    if grp is not None:
+        return bool(grp.get("eligible")), grp.get("reason", row.get("reason", ""))
+    return bool(row.get("eligible")), row.get("reason", "")
+
+
+def _account_row_tags(row: dict, *, current_account: str | None, suggested_account: str | None, active: dict) -> str:
+    acct = row["account"]
+    tags = []
+    if acct == current_account:
+        tags.append("当前")
+    if acct == suggested_account:
+        tags.append("建议换号" if current_account and acct != current_account else "推荐")
+    busy = sum(a.get("account") == acct for a in active.values())
+    if busy:
+        tags.append(f"运行中 {busy}")
+    return (" " + " ".join(f"[{t}]" for t in tags)) if tags else ""
+
+
+def pick_account(
+    quotas: list[dict],
+    cfg: dict,
+    active: dict,
+    *,
+    focus_group: str = "gemini",
+    current_account: str | None = None,
+    session_title: str = "",
+    use_fzf: bool = False,
+    status_view: bool = False,
+):
+    row_by_account = {r["account"]: r for r in quotas}
+    eligible_accounts = [r["account"] for r in quotas if _row_group_info(r, focus_group)[0]]
+    width = max((len(display_account(r["account"], cfg)) for r in quotas), default=6)
+    width = max(width, 6)
+    suggested_account = None
+    if current_account:
+        with contextlib.suppress(ValueError):
+            suggested_account = choose(quotas, cfg, active, group=focus_group, exclude=current_account)[0]["account"]
+    else:
+        with contextlib.suppress(ValueError):
+            suggested_account = choose(quotas, cfg, active, group=focus_group)[0]["account"]
+
+    if use_fzf and not status_view:
+        if not eligible_accounts:
+            print_quota_rows(quotas, sys.stderr, focus_group=focus_group, cfg=cfg)
+            print(f"暂无可用账号（额度组 {focus_group}）。", file=sys.stderr)
+            print("按回车返回会话列表", file=sys.stderr, flush=True)
+            return _PICK_EOF if not sys.stdin.readline() else None
+
+        candidates = []
+        for row in quotas:
+            label = format_quota_row(row, focus_group=focus_group, cfg=cfg, width=width) + _account_row_tags(
+                row, current_account=current_account, suggested_account=suggested_account, active=active
+            )
+            clean_label = "".join(c if c.isprintable() else " " for c in label)
+            candidates.append(f"{clean_label}\t{row['account']}")
+
+        title_short = " ".join((session_title or "无标题").split())[:40]
+        cur_disp = display_account(current_account, cfg) or "未知"
+        header = (
+            f"选择恢复账号（当前：{cur_disp} · {focus_group}）｜ {title_short}\n"
+            "↑↓ 选择   Enter 确认恢复   Esc 返回会话列表"
+        )
+        prompt = "选择账号 › "
+        while True:
+            result = subprocess.run(
+                [
+                    "fzf",
+                    "--sync",
+                    "--layout=reverse",
+                    "--border=rounded",
+                    "--info=inline",
+                    "--prompt=" + prompt,
+                    "--pointer=▸",
+                    "--no-sort",
+                    "--no-multi",
+                    "--delimiter=\t",
+                    "--with-nth=1",
+                    "--preview=printf '%s\\n' {1}",
+                    "--preview-window=down,3,wrap",
+                    "--header=" + header,
+                ],
+                input="\n".join(candidates),
+                stdout=subprocess.PIPE,
+                text=True,
+                env={**os.environ, "FZF_DEFAULT_OPTS": "", "SHELL": "/bin/sh"},
+            )
+            if result.returncode == 130:
+                return None
+            if result.returncode not in (0, 1):
+                raise ValueError(f"账号选择器退出，状态码 {result.returncode}")
+            selected = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+            if not selected:
+                return None
+            acct = selected.rsplit("\t", 1)[1]
+            ok, reason = _row_group_info(row_by_account[acct], focus_group)
+            if ok:
+                return acct
+            prompt = f"{display_account(acct, cfg)} 不可用（{reason}），请重选 › "
+
+    for idx, row in enumerate(quotas, 1):
+        line = format_quota_row(row, focus_group=focus_group, cfg=cfg, width=width) + _account_row_tags(
+            row, current_account=current_account, suggested_account=suggested_account, active=active
+        )
+        print(f"{idx}. {line}", file=sys.stderr)
+    if current_account:
+        if suggested_account:
+            print(
+                f"建议换号：{display_account(current_account, cfg)} → {display_account(suggested_account, cfg)}",
+                file=sys.stderr,
+            )
+        else:
+            print("暂无其他可用账号。", file=sys.stderr)
+    if not eligible_accounts:
+        print("暂无可用账号。按回车返回会话列表", file=sys.stderr, flush=True)
+        return _PICK_EOF if not sys.stdin.readline() else None
+
+    while True:
+        print("输入编号或账号名直接恢复，回车返回会话列表：", end="", file=sys.stderr, flush=True)
+        raw = sys.stdin.readline()
+        if not raw:
+            return _PICK_EOF
+        ans = raw.strip()
+        if not ans or ans == "q":
+            return None
+        acct = None
+        if ans.isdigit() and 1 <= int(ans) <= len(quotas):
+            acct = quotas[int(ans) - 1]["account"]
+        else:
+            resolved = resolve_account_name(ans, cfg)
+            if resolved in row_by_account:
+                acct = resolved
+        if not acct:
+            print(f"未知账号：{ans}；请输入 1-{len(quotas)} 或账号名。", file=sys.stderr)
+            continue
+        ok, reason = _row_group_info(row_by_account[acct], focus_group)
+        if not ok:
+            print(f"{display_account(acct, cfg)} 当前不可用（{reason}），请重新选择。", file=sys.stderr)
+            continue
+        return acct
+
+
+def pick_session(
+    rows: dict[str, dict],
+    tracked: dict,
+    cfg: dict,
+    cwd: str,
+    *,
+    store: Store,
+    focus_group: str = "gemini",
+    explicit_model: str | None = None,
+    explicit_group: str | None = None,
+):
     if not rows:
         print("没有可恢复的会话。", file=sys.stderr)
         return None
     if not sys.stdin.isatty():
         raise ValueError("请在交互终端运行，或指定会话 UUID / --last。")
+
+    def session_group(sid: str) -> str:
+        if explicit_group or explicit_model:
+            return focus_group
+        saved = tracked.get(sid) or {}
+        return quota_group_for_model(saved.get("model") or cfg["model"], saved.get("group"))
 
     entries = []
     for row in sorted(rows.values(), key=lambda r: (r["cwd"] != cwd, -r["updated_at"], r["id"])):
@@ -727,7 +894,12 @@ def pick_session(rows: dict[str, dict], tracked: dict, cfg: dict, cwd: str, *, s
             for idx, line in enumerate(visible, 1):
                 updated, account_disp, title, _, _ = line.split("\t")
                 print(f"{idx}. {updated}  {account_disp:6}  {title[:48]}", file=sys.stderr)
-            print("回车选第 1 条，或输入编号、/关键词、> 下一页、< 上一页、q 退出：", end="", file=sys.stderr, flush=True)
+            print(
+                "回车选第 1 条，或输入编号（加 @ 选账号，如 1@ 或 1@acc2）、/关键词、> 下一页、< 上一页、q 退出：",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
             raw = sys.stdin.readline()
             ans = raw.strip()
             if not raw or ans == "q":
@@ -739,8 +911,43 @@ def pick_session(rows: dict[str, dict], tracked: dict, cfg: dict, cwd: str, *, s
             elif ans.startswith("/"):
                 matches = [ln for ln in entries if ans[1:].casefold() in ln.casefold()]
                 page = 0
+            elif visible and "@" in ans:
+                idx_part, acct_part = ans.split("@", 1)
+                idx_part = idx_part.strip() or "1"
+                acct_part = acct_part.strip()
+                if idx_part not in map(str, range(1, len(visible) + 1)):
+                    print("无效编号，请重新输入。", file=sys.stderr)
+                    continue
+                sid = visible[int(idx_part) - 1].rsplit("\t", 1)[1]
+                if acct_part:
+                    resolved = resolve_account_name(acct_part, cfg)
+                    if resolved not in cfg["accounts"]:
+                        print(f"未知账号：{acct_part}", file=sys.stderr)
+                        continue
+                    return "resume", sid, resolved, None
+                sess_group = session_group(sid)
+                account = tracked.get(sid, {}).get("account") or rows[sid]["account"]
+                print("正在查询账号额度…", file=sys.stderr, flush=True)
+                quotas = query_all(cfg, group=sess_group)
+                queried_at = time.monotonic()
+                with store.transaction() as data:
+                    active = dict(data["active"])
+                chosen = pick_account(
+                    quotas,
+                    cfg,
+                    active,
+                    focus_group=sess_group,
+                    current_account=account,
+                    session_title=rows[sid]["title"],
+                    use_fzf=False,
+                    status_view=False,
+                )
+                if chosen is _PICK_EOF:
+                    return None
+                if chosen:
+                    return "resume", sid, chosen, (quotas, queried_at, sess_group)
             elif visible and (not ans or ans in map(str, range(1, len(visible) + 1))):
-                return "resume", visible[int(ans or "1") - 1].rsplit("\t", 1)[1]
+                return "resume", visible[int(ans or "1") - 1].rsplit("\t", 1)[1], None, None
 
     candidates = []
     for line in entries:
@@ -750,6 +957,7 @@ def pick_session(rows: dict[str, dict], tracked: dict, cfg: dict, cwd: str, *, s
     preview = "printf '%s\\n' {2} '账号'\\ {3} '目录'\\ {4} 'ID'\\ {5}"
     compact = size.columns < 75 or size.lines < 18
     header = "↑↓ 选择  Tab 详情  Enter 恢复" if compact else "↑↓ 选择   ←→ 翻页   Tab 详情   Enter 恢复   Esc 退出"
+    actions = "Ctrl-A 选号  Ctrl-S 查额度" if compact else "Ctrl-A 选账号  Ctrl-S 查额度/选号"
     command = [
         "fzf",
         "--sync",
@@ -766,8 +974,8 @@ def pick_session(rows: dict[str, dict], tracked: dict, cfg: dict, cwd: str, *, s
         "--preview=" + preview,
         "--preview-window=down,5,wrap" + (",hidden" if compact else ""),
         "--bind=tab:toggle-preview,left:page-up,right:page-down,<:page-up,>:page-down",
-        "--expect=ctrl-s",
-        "--header=Ctrl-S 查额度状态\n" + header,
+        "--expect=ctrl-a,ctrl-s",
+        "--header=" + actions + "\n" + header,
     ]
     query_text = ""
     while candidates:
@@ -789,26 +997,29 @@ def pick_session(rows: dict[str, dict], tracked: dict, cfg: dict, cwd: str, *, s
         if not selected:
             continue
         sid = selected.rsplit("\t", 1)[1]
-        if key != "ctrl-s":
-            return "resume", sid
+        if key not in ("ctrl-a", "ctrl-s"):
+            return "resume", sid, None, None
+        sess_group = session_group(sid)
         account = tracked.get(sid, {}).get("account") or rows[sid]["account"]
         print("正在查询账号额度…", file=sys.stderr, flush=True)
-        quotas = query_all(cfg, group=focus_group)
-        print_quota_rows(quotas, sys.stderr, focus_group=focus_group, cfg=cfg)
-        if account:
-            with store.transaction() as data:
-                active = dict(data["active"])
-            try:
-                target, _ = choose(quotas, cfg, active, group=focus_group, exclude=account)
-                print(
-                    f"建议换号：{display_account(account, cfg)} → {display_account(target['account'], cfg)}",
-                    file=sys.stderr,
-                )
-            except ValueError:
-                print("暂无其他可用账号。", file=sys.stderr)
-        print("按回车返回会话列表", file=sys.stderr, flush=True)
-        if not sys.stdin.readline():
+        quotas = query_all(cfg, group=sess_group)
+        queried_at = time.monotonic()
+        with store.transaction() as data:
+            active = dict(data["active"])
+        chosen = pick_account(
+            quotas,
+            cfg,
+            active,
+            focus_group=sess_group,
+            current_account=account,
+            session_title=rows[sid]["title"],
+            use_fzf=(key == "ctrl-a"),
+            status_view=(key == "ctrl-s"),
+        )
+        if chosen is _PICK_EOF:
             return None
+        if chosen:
+            return "resume", sid, chosen, (quotas, queried_at, sess_group)
     return None
 
 
@@ -1152,6 +1363,7 @@ def main() -> int:
     old: dict = {}
     conv_map: dict[str, dict] = {}
     held: list = []
+    prefetched_quotas = None
 
     if args.command in ("resume", "switch"):
         picking = args.command == "resume" and not args.session and not args.last
@@ -1166,11 +1378,16 @@ def main() -> int:
                 str(Path(args.cwd or os.getcwd()).resolve()),
                 store=store,
                 focus_group=focus_group,
+                explicit_model=args.model,
+                explicit_group=args.group,
             )
             if choice is None:
                 return 0
-            args.command, sid = choice
-            print("已选择会话，正在查询账号额度…", file=sys.stderr, flush=True)
+            args.command, sid, chosen_account, prefetched_quotas = choice
+            if chosen_account:
+                args.account = chosen_account
+            if prefetched_quotas is None:
+                print("已选择会话，正在查询账号额度…", file=sys.stderr, flush=True)
         with store.transaction() as data:
             if args.last:
                 last_cwd = str(Path(args.cwd or os.getcwd()).resolve())
@@ -1195,7 +1412,14 @@ def main() -> int:
         model = args.model or old.get("model") or cfg["model"]
         saved_group = old.get("group") if not args.model else None
         group = quota_group_for_model(model, args.group or saved_group)
-        rows = query_all(cfg, group=group)
+        if (
+            prefetched_quotas is not None
+            and prefetched_quotas[2] == group
+            and time.monotonic() - prefetched_quotas[1] <= 30
+        ):
+            rows = prefetched_quotas[0]
+        else:
+            rows = query_all(cfg, group=group)
         if args.command == "status":
             with store.transaction() as data:
                 active = dict(data["active"])
